@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Labyrintspel</title>
+<style>
+  :root{
+    --bg:#0f1720;
+    --panel:#0b1220;
+    --accent:#7dd3fc;
+    --player:#ffd166;
+    --goal:#7cdb7c;
+    --wall:#e2e8f0;
+  }
+  html,body{height:100%;margin:0;background:var(--bg);color:#e6eef6;font-family:Inter,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:980px;margin:28px auto;padding:18px;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border-radius:12px;box-shadow:0 6px 30px rgba(2,6,23,0.6)}
+  header{display:flex;gap:16px;align-items:center;justify-content:space-between;margin-bottom:12px}
+  h1{font-size:18px;margin:0}
+  .controls{display:flex;gap:8px;flex-wrap:wrap}
+  button{background:var(--panel);border:1px solid rgba(255,255,255,0.04);color:var(--accent);padding:8px 12px;border-radius:8px;cursor:pointer;font-weight:600}
+  button.small{padding:6px 8px;font-size:14px}
+  .meta{display:flex;gap:10px;align-items:center;color:#cfeeff;font-size:14px}
+  canvas{display:block;background:#081023;margin:0 auto;border-radius:8px;max-width:100%;height:auto}
+  footer{margin-top:12px;font-size:13px;color:#9fbcd8}
+  .kbd{background:#081722;padding:4px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.03)}
+  @media (max-width:560px){ header{flex-direction:column;align-items:flex-start} .controls{width:100%} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Labyrintspel</h1>
+      <div style="margin-top:6px;color:#bfe8ff;font-size:13px">Använd piltangenter eller WASD för att röra bollen.</div>
+    </div>
+    <div class="controls">
+      <div class="meta">
+        <div>Tid: <span id="timer">0.00</span>s</div>
+        <div>|</div>
+        <div>Steg: <span id="steps">0</span></div>
+        <div>|</div>
+        <div>Storlek: <select id="sizeSelect">
+          <option value="15">15×15</option>
+          <option value="21" selected>21×21</option>
+          <option value="31">31×31</option>
+        </select></div>
+      </div>
+      <button id="newBtn" class="small">Ny labyrint</button>
+      <button id="solveBtn" class="small">Visa lösning</button>
+      <button id="resetBtn" class="small">Reset spelare</button>
+    </div>
+  </header>
+
+  <main>
+    <canvas id="game" width="700" height="700" aria-label="Labyrint spel canvas"></canvas>
+  </main>
+
+  <footer>
+    <div>Tips: För GitHub Pages, lägg filen i ett repo och aktivera Pages eller öppna `index.html` lokalt.</div>
+  </footer>
+</div>
+
+<script>
+/*
+  Labyrintspel i en fil.
+  - Genererar labyrint med recursive backtracker (DFS)
+  - Collision via cell-check, spelare rörs i små steg
+  - Lösning (A*) som visar kortaste vägen
+  - Anpassningsbar storlek
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let cells = [];
+let cols = 21, rows = 21;
+let cellSize = 32;
+let stack = [];
+let current;
+let gridW, gridH;
+let player = {x:0.5,y:0.5}; // in cells (float center)
+let goal = {x:0,y:0};
+let keys = {};
+let running = false;
+let startTime = 0;
+let elapsed = 0;
+let steps = 0;
+let showSolution = false;
+let solutionPath = [];
+
+const timerEl = document.getElementById('timer');
+const stepsEl = document.getElementById('steps');
+const newBtn = document.getElementById('newBtn');
+const solveBtn = document.getElementById('solveBtn');
+const resetBtn = document.getElementById('resetBtn');
+const sizeSelect = document.getElementById('sizeSelect');
+
+function setupSize() {
+  cols = parseInt(sizeSelect.value);
+  // Ensure odd dims for nice maze
+  if (cols % 2 === 0) cols++;
+  rows = cols;
+  // Resize canvas to best-fit while keeping square
+  const maxSize = Math.min(window.innerWidth - 80, 760);
+  canvas.width = canvas.height = Math.max(320, Math.min(maxSize, cols * 28));
+  cellSize = canvas.width / cols;
+}
+
+function Cell(i,j){
+  this.i = i; this.j = j;
+  // walls: top,right,bottom,left
+  this.walls = [true,true,true,true];
+  this.visited = false;
+}
+Cell.prototype.neighbors = function(){
+  const n = [];
+  const i=this.i, j=this.j;
+  if (j>0) n.push({c:cells[idx(i,j-1)],dir:0});
+  if (i<cols-1) n.push({c:cells[idx(i+1,j)],dir:1});
+  if (j<rows-1) n.push({c:cells[idx(i,j+1)],dir:2});
+  if (i>0) n.push({c:cells[idx(i-1,j)],dir:3});
+  return n.filter(x=>!x.c.visited);
+};
+
+function idx(i,j){ return j*cols + i; }
+
+function carve(a,b,dir){
+  // remove wall between a and b given direction from a -> b
+  a.walls[dir] = false;
+  const opposite = [2,3,0,1];
+  b.walls[opposite[dir]] = false;
+}
+
+function generateMaze(){
+  cells = [];
+  for (let j=0;j<rows;j++){
+    for (let i=0;i<cols;i++){
+      cells.push(new Cell(i,j));
+    }
+  }
+  // start at (0,0)
+  const start = cells[0];
+  start.visited = true;
+  stack = [start];
+  while (stack.length){
+    current = stack[stack.length-1];
+    const avail = current.neighbors();
+    if (avail.length){
+      const pick = avail[Math.floor(Math.random()*avail.length)];
+      const next = pick.c;
+      carve(current,next,pick.dir);
+      next.visited = true;
+      stack.push(next);
+    } else {
+      stack.pop();
+    }
+  }
+  // reset visited flags for optional pathfinding
+  cells.forEach(c=>c.visited=false);
+  // set player + goal
+  player.x = 0.5; player.y = 0.5;
+  goal.x = cols - 0.5; goal.y = rows - 0.5;
+  steps = 0; stepsEl.textContent = steps;
+  elapsed = 0; timerEl.textContent = "0.00";
+  startTime = performance.now();
+  running = true;
+  showSolution = false;
+  solutionPath = [];
+}
+
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  // background
+  ctx.fillStyle = "#081023";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // draw maze walls
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--wall').trim() || '#e2e8f0';
+  ctx.lineWidth = Math.max(1, cellSize * 0.07);
+  ctx.lineCap = 'square';
+  for (let c of cells){
+    const x = c.i * cellSize;
+    const y = c.j * cellSize;
+    ctx.beginPath();
+    if (c.walls[0]){ ctx.moveTo(x,y); ctx.lineTo(x+cellSize,y); } // top
+    if (c.walls[1]){ ctx.moveTo(x+cellSize,y); ctx.lineTo(x+cellSize,y+cellSize); } // right
+    if (c.walls[2]){ ctx.moveTo(x+cellSize,y+cellSize); ctx.lineTo(x,y+cellSize); } // bottom
+    if (c.walls[3]){ ctx.moveTo(x,y+cellSize); ctx.lineTo(x,y); } // left
+    ctx.stroke();
+  }
+
+  // draw solution path (optional)
+  if (showSolution && solutionPath.length){
+    ctx.beginPath();
+    ctx.lineWidth = Math.max(2, cellSize * 0.14);
+    ctx.strokeStyle = 'rgba(124,219,124,0.9)'; // greenish
+    let first = true;
+    for (let p of solutionPath){
+      const cx = (p.i + 0.5) * cellSize;
+      const cy = (p.j + 0.5) * cellSize;
+      if (first){ ctx.moveTo(cx,cy); first=false } else ctx.lineTo(cx,cy);
+    }
+    ctx.stroke();
+  }
+
+  // draw goal
+  ctx.beginPath();
+  const gx = goal.x * cellSize;
+  const gy = goal.y * cellSize;
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--goal').trim() || '#7cdb7c';
+  ctx.arc(gx, gy, Math.max(6, cellSize*0.18), 0, Math.PI*2);
+  ctx.fill();
+
+  // draw player
+  ctx.beginPath();
+  const px = player.x * cellSize;
+  const py = player.y * cellSize;
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--player').trim() || '#ffd166';
+  ctx.arc(px, py, Math.max(5, cellSize*0.16), 0, Math.PI*2);
+  ctx.fill();
+
+  // subtle shadow for player
+  ctx.beginPath();
+  ctx.fillStyle = "rgba(0,0,0,0.12)";
+  ctx.ellipse(px, py + Math.max(6, cellSize*0.14), Math.max(8, cellSize*0.18), Math.max(3, cellSize*0.06), 0, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function canMoveTo(cx,cy){
+  // clamp to inside
+  if (cx < 0.15 || cy < 0.15 || cx > cols-0.15 || cy > rows-0.15) return false;
+  // determine which cell center we're in and check walls based on direction from cell center
+  // We'll approximate by checking collisions with walls of the cell we're moving into.
+  const ci = Math.floor(cx);
+  const cj = Math.floor(cy);
+  const cell = cells[idx(ci,cj)];
+  // within-cell offset from center
+  const ox = cx - (ci + 0.5);
+  const oy = cy - (cj + 0.5);
+  const threshold = 0.45; // fraction of half-cell before colliding
+  // check top wall
+  if (oy < -threshold && cell.walls[0]) return false;
+  // bottom
+  if (oy > threshold && cell.walls[2]) return false;
+  // left
+  if (ox < -threshold && cell.walls[3]) return false;
+  // right
+  if (ox > threshold && cell.walls[1]) return false;
+  return true;
+}
+
+function update(dt){
+  if (!running) return;
+  // movement speed in cells per second
+  const speed = 4.2; // cells/s
+  let vx = 0, vy = 0;
+  if (keys.ArrowUp || keys.w) vy -= 1;
+  if (keys.ArrowDown || keys.s) vy += 1;
+  if (keys.ArrowLeft || keys.a) vx -= 1;
+  if (keys.ArrowRight || keys.d) vx += 1;
+  if (vx || vy){
+    const norm = Math.hypot(vx,vy) || 1;
+    vx = (vx / norm) * speed * dt;
+    vy = (vy / norm) * speed * dt;
+    // try to move in x then y (slide along walls)
+    let nx = player.x + vx;
+    if (canMoveTo(nx, player.y)){
+      player.x = nx;
+    } else {
+      // small step attempt
+      const signx = Math.sign(vx);
+      let step = signx * Math.min(Math.abs(vx), 0.1);
+      if (canMoveTo(player.x + step, player.y)) player.x += step;
+    }
+    let ny = player.y + vy;
+    if (canMoveTo(player.x, ny)){
+      player.y = ny;
+    } else {
+      const signy = Math.sign(vy);
+      let step = signy * Math.min(Math.abs(vy), 0.1);
+      if (canMoveTo(player.x, player.y + step)) player.y += step;
+    }
+    // count steps roughly when center moves more than 0.35 cell in Manhattan from previous integer center
+    steps++;
+    stepsEl.textContent = steps;
+  }
+  // update timer
+  elapsed = (performance.now() - startTime) / 1000;
+  timerEl.textContent = elapsed.toFixed(2);
+
+  // check reached goal
+  if (Math.hypot(player.x - goal.x, player.y - goal.y) < 0.45){
+    running = false;
+    timerEl.textContent = elapsed.toFixed(2);
+    setTimeout(()=> alert(`Grattis! Du klarade labyrinten på ${elapsed.toFixed(2)} s och ${steps} steg.`), 50);
+  }
+}
+
+let last = performance.now();
+function loop(){
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ------- A* pathfinding for solution -------
+function heuristic(a,b){ return Math.abs(a.i-b.i) + Math.abs(a.j-b.j); }
+function findPath(){
+  // grid graph where neighbors exist if no wall between
+  const startCell = cells[idx(Math.floor(player.x), Math.floor(player.y))];
+  const goalCell = cells[idx(Math.floor(goal.x), Math.floor(goal.y))];
+  const open = new TinyHeap((a,b)=>a.f-b.f);
+  const cameFrom = new Map();
+  const gScore = new Map();
+  function key(c){ return c.i + ',' + c.j; }
+  gScore.set(key(startCell), 0);
+  open.push({cell:startCell, f:heuristic(startCell,goalCell)});
+  let found = false;
+  while (open.size()){
+    const cur = open.pop().cell;
+    if (cur === goalCell){ found = true; break; }
+    // neighbors depending on walls
+    const ni = [];
+    if (!cur.walls[0]) ni.push(cells[idx(cur.i,cur.j-1)]);
+    if (!cur.walls[1]) ni.push(cells[idx(cur.i+1,cur.j)]);
+    if (!cur.walls[2]) ni.push(cells[idx(cur.i,cur.j+1)]);
+    if (!cur.walls[3]) ni.push(cells[idx(cur.i-1,cur.j)]);
+    for (let n of ni){
+      const k = key(n);
+      const tentative = gScore.get(key(cur)) + 1;
+      if (tentative < (gScore.get(k) ?? Infinity)){
+        cameFrom.set(k, cur);
+        gScore.set(k, tentative);
+        const f = tentative + heuristic(n,goalCell);
+        open.push({cell:n,f});
+      }
+    }
+  }
+  if (!found) return [];
+  // reconstruct
+  const path = [];
+  let curKey = key(goalCell);
+  let curCell = goalCell;
+  while (curCell && curCell !== startCell){
+    path.push({i:curCell.i, j:curCell.j});
+    const prev = cameFrom.get(curKey);
+    curCell = prev;
+    curKey = curCell ? key(curCell) : null;
+  }
+  path.push({i:startCell.i, j:startCell.j});
+  path.reverse();
+  return path;
+}
+
+// Tiny binary heap for A*
+function TinyHeap(cmp){
+  this.cmp = cmp;
+  this.data = [];
+}
+TinyHeap.prototype.push = function(x){
+  this.data.push(x);
+  let i = this.data.length-1;
+  while (i>0){
+    const p = Math.floor((i-1)/2);
+    if (this.cmp(this.data[i], this.data[p]) < 0){
+      [this.data[i], this.data[p]] = [this.data[p], this.data[i]];
+      i = p;
+    } else break;
+  }
+}
+TinyHeap.prototype.pop = function(){
+  if (!this.data.length) return null;
+  const top = this.data[0];
+  const end = this.data.pop();
+  if (this.data.length){
+    this.data[0] = end;
+    let i = 0;
+    while (true){
+      const l = 2*i+1, r = 2*i+2;
+      let m = i;
+      if (l < this.data.length && this.cmp(this.data[l], this.data[m]) < 0) m = l;
+      if (r < this.data.length && this.cmp(this.data[r], this.data[m]) < 0) m = r;
+      if (m === i) break;
+      [this.data[i], this.data[m]] = [this.data[m], this.data[i]];
+      i = m;
+    }
+  }
+  return top;
+}
+TinyHeap.prototype.size = function(){ return this.data.length; }
+
+// input handling
+window.addEventListener('keydown', e=>{
+  keys[e.key] = true;
+  // prevent arrow keys scrolling
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+window.addEventListener('keyup', e=>{
+  keys[e.key] = false;
+});
+
+// buttons
+newBtn.addEventListener('click', ()=>{ setupSize(); generateMaze(); });
+resetBtn.addEventListener('click', ()=>{ player.x = 0.5; player.y = 0.5; steps = 0; stepsEl.textContent = steps; startTime = performance.now(); running=true; });
+solveBtn.addEventListener('click', ()=>{
+  showSolution = !showSolution;
+  if (showSolution) {
+    solutionPath = findPath();
+    if (!solutionPath.length) alert('Ingen lösning hittades (ovanligt).');
+  } else {
+    solutionPath = [];
+  }
+  solveBtn.textContent = showSolution ? 'Dölj lösning' : 'Visa lösning';
+});
+
+sizeSelect.addEventListener('change', ()=>{
+  setupSize();
+  generateMaze();
+});
+
+// initialize
+function init(){
+  setupSize();
+  generateMaze();
+  requestAnimationFrame(loop);
+}
+init();
+
+</script>
+</body>
+</html>
